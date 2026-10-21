@@ -306,7 +306,7 @@ def _clamp_edge_rate(rate_pct):
 # ==========================================
 # CẤU HÌNH SERVER & PHIÊN BẢN
 # ==========================================
-APP_VERSION = "1.0.102"
+APP_VERSION = "1.0.103"
 SERVER_URL = "http://163.61.182.119:8000"
 GITHUB_REPO = "anhstudiovn/hongguo-downloader"  # đổi thành repo thật của bạn
 
@@ -2290,39 +2290,17 @@ class HonggouScanThread(QThread):
 
             total_episodes = _hg_episode_count(detail)
 
-            payload = {
-                "url": self.url, "series_id": series_id, "expected_total": total_episodes,
-                "title": title, "cover_url": cover_url
-            }
-            
-            # Auto-retry khi server quá tải (503/502/504) - tối đa 3 lần
-            _RETRY_CODES = {502, 503, 504}
-            res = None
-            for _attempt in range(1, 4):
-                res = requests.post(f"{SERVER_URL}/api/client/add_job", json=payload,
-                                    headers={"Authorization": f"Bearer {self.auth_token}"}, timeout=15)
-                if res.status_code not in _RETRY_CODES:
-                    break
-                if _attempt < 3:
-                    time.sleep(_attempt * 3)  # 3s, 6s
-
-            if res.status_code == 200:
-                data = res.json()
-                data["title"] = title
-                data["cover_url"] = cover_url
-                data["intro"] = duju_info.get("intro") or _hg_summary(detail) or _hg_summary(data)
-                data["original_title"] = original_title
-                data["summary_source"] = (duju_info.get("summary_source") if duju_info.get("intro") else self.url)
-                data["total_episodes"] = total_episodes
-                self.scan_result.emit(data)
-            else:
-                err_msg = res.text
-                try: err_msg = res.json().get("detail", res.text)
-                except: pass
-                if res.status_code in _RETRY_CODES:
-                    self.error_signal.emit("Máy chủ đang quá tải. Vui lòng chờ 1-2 phút rồi bấm lại nhé!")
-                else:
-                    self.error_signal.emit(f"Máy chủ từ chối yêu cầu (Mã {res.status_code}). Vui lòng thử lại sau ít phút.")
+            # Luồng Hongguo trực tiếp: không tạo job, không poll job_status và
+            # không đụng vào kho/R2 hay các cổng BOOM. Số tập lấy từ chính web nguồn;
+            # khi bấm tải, link được Momigo cấp trực tiếp cho các tập đã chọn.
+            self.scan_result.emit({
+                "status": "direct_ready", "job_id": "", "series_id": series_id,
+                "title": title, "cover_url": cover_url,
+                "intro": duju_info.get("intro") or _hg_summary(detail),
+                "original_title": original_title,
+                "summary_source": (duju_info.get("summary_source") if duju_info.get("intro") else self.url),
+                "total_episodes": total_episodes, "episodes": []
+            })
 
         except requests.exceptions.RequestException as e: 
             self.error_signal.emit("Máy chủ đang quá tải. Vui lòng chờ 1-2 phút rồi bấm lại nhé!")
@@ -2339,17 +2317,10 @@ class JobStatusMonitorThread(QThread):
         self.running = True
 
     def run(self):
-        while self.running:
-            try:
-                res = requests.get(f"{SERVER_URL}/api/client/job_status/{self.job_id}", headers={"Authorization": f"Bearer {self.auth_token}"}, timeout=5)
-                if res.status_code == 200:
-                    data = res.json()
-                    self.update_signal.emit(data)
-                    if data.get("status") in ["completed", "error"]:
-                        self.running = False
-                        break
-            except: pass
-            time.sleep(5) 
+        # Hongguo dung che do tai truc tiep. Khong duoc poll job_status nua,
+        # ke ca voi tab cu co job_id duoc khoi phuc luc mo ung dung.
+        self.running = False
+        return
 
     def stop(self): self.running = False
 
@@ -2358,14 +2329,15 @@ class StreamDownloadThread(QThread):
     error_signal = pyqtSignal(str)
     all_done_signal = pyqtSignal()
 
-    def __init__(self, payload, auth_token):
+    def __init__(self, payload, auth_token, endpoint="/api/honggou/direct_download_links"):
         super().__init__()
         self.payload = payload
         self.auth_token = auth_token
+        self.endpoint = endpoint
 
     def run(self):
         try:
-            url = f"{SERVER_URL}/api/client/stream_download_links"
+            url = f"{SERVER_URL}{self.endpoint}"
             headers = {"Authorization": f"Bearer {self.auth_token}", "Content-Type": "application/json"}
             
             with requests.post(url, json=self.payload, headers=headers, timeout=(15, 300), stream=True) as resp:
@@ -2406,16 +2378,52 @@ class StreamDownloadThread(QThread):
 class RetryDeadLinkThread(QThread):
     new_link_signal = pyqtSignal(dict)
     
-    def __init__(self, username, job_id, series_id, episode_number, auth_token):
+    def __init__(self, username, job_id, series_id, episode_number, auth_token, direct_mode=True):
         super().__init__()
         self.username = username
         self.job_id = job_id
         self.series_id = series_id
         self.episode_number = episode_number
         self.auth_token = auth_token
+        self.direct_mode = direct_mode
         
     def run(self):
         try:
+            if self.direct_mode:
+                payload = {
+                    "username": self.username, "series_id": self.series_id,
+                    "episodes": [self.episode_number], "num_episodes": 1,
+                    "job_id": ""
+                }
+                res = requests.post(
+                    f"{SERVER_URL}/api/honggou/direct_download_links", json=payload,
+                    headers={"Authorization": f"Bearer {self.auth_token}", "Accept": "text/event-stream"},
+                    timeout=(15, 300), stream=True)
+                if res.status_code != 200:
+                    self.new_link_signal.emit({"status": "error", "episode_number": self.episode_number,
+                                                "message": f"Server lỗi {res.status_code}"})
+                    return
+                for raw_line in res.iter_lines():
+                    if not raw_line:
+                        continue
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data: "):
+                        continue
+                    try:
+                        data = json.loads(line[6:])
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get("url"):
+                        data["status"] = "success"
+                        self.new_link_signal.emit(data)
+                        return
+                    if data.get("error"):
+                        self.new_link_signal.emit({"status": "error", "episode_number": self.episode_number,
+                                                    "message": data["error"]})
+                        return
+                self.new_link_signal.emit({"status": "error", "episode_number": self.episode_number,
+                                            "message": "Nguồn không trả link mới."})
+                return
             url = f"{SERVER_URL}/api/client/retry_dead_link"
             payload = {
                 "username": self.username,
@@ -6323,7 +6331,8 @@ class HonggouWidget(QWidget):
             "cover_bytes": getattr(self, 'current_cover_bytes', None),
             "cover_pixmap": getattr(self, 'current_cover_pixmap', None),
             "total_eps": getattr(self, 'current_total_eps', 0),
-            "job_id": getattr(self, 'current_job_id', None),
+            # Khong luu job cu; tranh tab khoi phuc tu bat monitor sau khi mo app.
+            "job_id": "",
         })
 
     def _on_series_tab_changed(self, index):
@@ -6348,7 +6357,8 @@ class HonggouWidget(QWidget):
         self.current_cover_bytes = d.get("cover_bytes")
         self.current_cover_pixmap = d.get("cover_pixmap")
         self.current_total_eps = d.get("total_eps", 0)
-        self.current_job_id = d.get("job_id", None)
+        # Hongguo direct mode khong dung job queue.
+        self.current_job_id = ""
         # nạp cấu hình riêng của tab này (nếu đã lưu)
         if hasattr(self, '_apply_config') and d.get("config"):
             self._apply_config(d["config"])
@@ -6652,7 +6662,8 @@ class HonggouWidget(QWidget):
             self.btn_scan.setText("🔍 Tìm / Quét Phim")
         
         status = data.get("status")
-        self.current_job_id = data.get("job_id")
+        # Khong nhan hay luu job_id, du response cu co gui lai gia tri nay.
+        self.current_job_id = ""
         self.current_series_id = str(data.get("series_id", "")) 
         self.current_title = data.get("title", "Không rõ tên")
         self.current_cover_url = data.get("cover_url", "")
@@ -6732,13 +6743,9 @@ class HonggouWidget(QWidget):
 
         self._render_table(total_eps, self.current_episodes)
 
-        if status not in ["cache_hit", "completed"] and self.current_job_id:
-            self.monitor_thread = JobStatusMonitorThread(self.current_job_id, self.auth_token)
-            self._tab_data[target_table]["monitor_thread"] = self.monitor_thread
-            self._keep_thread_alive(self.monitor_thread)
-            self.monitor_thread.update_signal.connect(
-                lambda update, t=target_table: self._on_monitor_update_for_tab(t, update))
-            self.monitor_thread.start()
+        # Hongguo direct mode: khong co job queue va khong khoi dong monitor.
+        self.monitor_thread = None
+        self._tab_data[target_table]["monitor_thread"] = None
 
         if getattr(self, '_scan_queue_running', False):
             self._scan_item_finished()
@@ -6895,7 +6902,7 @@ class HonggouWidget(QWidget):
         self._active_dl_table = self.table
         self._active_dl_series_id = self.current_series_id
         self._active_dl_title = self.current_title
-        self._active_dl_job_id = self.current_job_id
+        self._active_dl_job_id = ""
 
         if getattr(self, 'monitor_thread', None):
             self.monitor_thread.stop()
@@ -6982,10 +6989,12 @@ class HonggouWidget(QWidget):
         
         payload = {
             "username": self.username,
-            "num_episodes": num_eps,
+            # Server bắt buộc số tập trong request. Dùng chính danh sách người
+            # dùng vừa chọn để không lệch với payload khi chỉ tải một phần bộ.
+            "num_episodes": len(selected_eps_nums),
             "series_id": self.current_series_id,
             "episodes": selected_eps_nums,
-            "job_id": self.current_job_id
+            "job_id": ""
         }
         
         self.stream_thread = StreamDownloadThread(payload, self.auth_token)
@@ -9109,10 +9118,8 @@ class MainWindow(QMainWindow):
             payload = {"current_job_id": "", "series_id": "", "action": ""}
             if hasattr(self, 'honggou_tab'):
                 tab = self.honggou_tab
-                if tab.current_job_id: payload["current_job_id"] = str(tab.current_job_id)
                 if tab.current_series_id: payload["series_id"] = str(tab.current_series_id)
-                if tab.monitor_thread and tab.monitor_thread.isRunning(): payload["action"] = "Đang chờ tải phim"
-                elif tab.current_episodes: payload["action"] = "Đang xem danh sách tập"
+                if tab.current_episodes: payload["action"] = "Đang xem danh sách tập"
                 else: payload["action"] = "Đang lướt kho phim"
             requests.post(f"{SERVER_URL}/api/client/heartbeat", json=payload, headers={"Authorization": f"Bearer {token}"}, timeout=5)
         except: pass
