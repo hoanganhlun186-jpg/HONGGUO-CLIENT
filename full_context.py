@@ -70,3 +70,22 @@ def save_rules(path,signature,rules,parts,episodes):
         os.replace(tmp,path)
     finally:
         if os.path.exists(tmp): os.remove(tmp)
+
+
+def validate_text_rules(response, is_refusal):
+    """Accept complete editorial notes, never an error or a quoted refusal alone."""
+    text = str(response or '').strip()
+    if not text or text.startswith('ERROR'):
+        raise ValueError(text or 'Gemini trả bộ quy ước trống')
+    # A cited line of dialogue is data, not the assistant declining the task.
+    prose = re.sub(r'“[^”\n]*”|"[^"\n]*"|‘[^’\n]*’', '', text)
+    if is_refusal(prose):
+        raise ValueError('Gemini từ chối phân tích bối cảnh')
+    headings = ('Bối cảnh', 'Văn phong', 'Nhân vật', 'Xưng hô hai chiều',
+                'Thay đổi quan hệ', 'Thuật ngữ', 'Chưa rõ')
+    missing = [h for h in headings if not re.search(
+        r'^\s*(?:[#*•\-–\d.)]+\s*)*' + re.escape(h) + r'\s*(?:[:：]|\*|$)',
+        text, re.I | re.M)]
+    if missing:
+        raise ValueError('Quy ước thiếu mục: ' + ', '.join(missing))
+    return text

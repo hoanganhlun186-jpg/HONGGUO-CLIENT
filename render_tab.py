@@ -12,7 +12,7 @@
     • [MỚI] Tự động gộp trọn bộ video sau khi render xong
 ═══════════════════════════════════════════════════════════
 """
-import os, sys, subprocess, re, shutil, time, tempfile, base64, threading, copy
+import os, sys, subprocess, re, shutil, time, tempfile, base64, threading, copy, random
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -324,6 +324,78 @@ def _thumb_find_el(page, sels, timeout=6000, cancel_check=None):
         except Exception:
             continue
     return None
+
+
+class PreviewSourceThread(QThread):
+    """Build an AV1 software-decoded proxy without changing the render source."""
+    ready = pyqtSignal(str, str, str)
+
+    def __init__(self, source, parent=None):
+        super().__init__(parent)
+        self.source = source
+
+    def run(self):
+        import hashlib, json
+        tmp = None
+        process = None
+        try:
+            ffmpeg = get_ffmpeg_path()
+            probe = os.path.join(os.path.dirname(ffmpeg),
+                                 "ffprobe.exe" if os.name == "nt" else "ffprobe")
+            probe = probe if os.path.isfile(probe) else (shutil.which("ffprobe") or probe)
+            info = subprocess.run(
+                [probe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=codec_name", "-of", "json", self.source],
+                capture_output=True, text=True, timeout=20,
+                creationflags=CREATE_NO_WINDOW, check=True)
+            streams = json.loads(info.stdout).get("streams", [])
+            if self.isInterruptionRequested():
+                return
+            if not streams or streams[0].get("codec_name") != "av1":
+                self.ready.emit(self.source, self.source, "")
+                return
+            stat = os.stat(self.source)
+            key = hashlib.sha256((os.path.abspath(self.source) + str(stat.st_size)
+                                  + str(stat.st_mtime_ns)).encode()).hexdigest()
+            cache = os.path.join(tempfile.gettempdir(), "BOOM_preview_av1")
+            os.makedirs(cache, exist_ok=True)
+            target = os.path.join(cache, key + ".mp4")
+            if not os.path.isfile(target):
+                # Unique staging file prevents interrupted/parallel jobs poisoning the cache.
+                fd, tmp = tempfile.mkstemp(suffix=".mp4", dir=cache)
+                os.close(fd)
+                command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                           "-hwaccel", "none", "-c:v", "libaom-av1", "-threads", "4",
+                           "-i", self.source, "-map", "0:v:0", "-map", "0:a:0?",
+                           "-vf", "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                           "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                           "-threads", "4", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                           "-b:a", "96k", "-movflags", "+faststart", tmp]
+                with tempfile.TemporaryFile() as log:
+                    process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
+                                               stderr=log, creationflags=CREATE_NO_WINDOW)
+                    while process.poll() is None:
+                        if self.isInterruptionRequested():
+                            process.terminate()
+                            process.wait()
+                            return
+                        self.msleep(100)
+                    if process.returncode:
+                        log.seek(0)
+                        raise RuntimeError(log.read().decode("utf-8", "replace")[-800:])
+                os.replace(tmp, target)
+                tmp = None
+            if not self.isInterruptionRequested():
+                self.ready.emit(self.source, target, "")
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.ready.emit(self.source, "", str(exc))
+        finally:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait()
+            if tmp and os.path.isfile(tmp):
+                os.remove(tmp)
 
 
 class GeminiThumbnailThread(QThread):
@@ -2473,6 +2545,67 @@ class SingleRenderThread(QThread):
         if pct != last_pct:
             self.progress.emit(pct)
         return pct
+
+    @staticmethod
+    def _random_watermark_overlay(duration, visible_sec, seed):
+        """Tạo biểu thức overlay đổi vị trí theo từng khoảng thời gian."""
+        duration = max(0.0, float(duration or 0.0))
+        visible_sec = max(1.0, float(visible_sec or 4.0))
+        rng = random.Random(str(seed))
+        # Chỉ nhảy giữa bốn góc để watermark không che khuôn mặt/nội dung ở giữa.
+        anchors = [
+            (.04, .05), (.96, .05),
+            (.04, .94), (.96, .94),
+        ]
+        intervals = []
+        if duration <= 0.0:
+            return None
+        cursor = rng.uniform(.5, min(3.0, max(.5, duration * .12)))
+        previous = None
+        # Giới hạn số đoạn để filter_complex không phình quá lớn với phim dài.
+        max_events = 90
+        min_gap = max(2.0, visible_sec * .75, duration / max_events - visible_sec)
+        max_gap = max(4.0, visible_sec * 2.0, min_gap * 1.45)
+        while cursor < duration and len(intervals) < max_events:
+            end = min(duration, cursor + visible_sec)
+            choices = [a for a in anchors if a != previous] or anchors
+            anchor = rng.choice(choices)
+            intervals.append((cursor, end, anchor))
+            previous = anchor
+            cursor = end + rng.uniform(min_gap, max_gap)
+        if not intervals:
+            intervals.append((0.0, min(duration, visible_sec), rng.choice(anchors)))
+
+        def _coord(axis):
+            fallback = "0"
+            for start, end, (px, py) in reversed(intervals):
+                pct = px if axis == "x" else py
+                span = "main_w-overlay_w" if axis == "x" else "main_h-overlay_h"
+                value = f"({span})*{pct:.2f}"
+                fallback = f"if(between(t,{start:.3f},{end:.3f}),{value},{fallback})"
+            return fallback
+
+        enable = "+".join(f"between(t,{start:.3f},{end:.3f})" for start, end, _ in intervals)
+        return _coord("x"), _coord("y"), enable, len(intervals)
+
+    @staticmethod
+    def _cross_watermark_overlay(period_sec, phase_offset=0.0):
+        """Cho chữ chạy chậm theo đường chéo ngẫu nhiên, cắt qua giữa màn hình."""
+        period = max(12.0, float(period_sec or 30.0))
+        phase = float(phase_offset or 0.0)
+        shifted = f"t+{phase:.3f}"
+        p = f"mod({shifted},{period:.3f})/{period:.3f}"
+        cycle = f"floor(({shifted})/{period:.3f})"
+        # Hai hàm sin với hệ số khác nhau tạo chuỗi giả-ngẫu-nhiên ổn định cho
+        # từng lượt, không làm watermark giật vị trí trong lúc đang chạy.
+        direction = f"abs(sin(({cycle}+1)*12.9898))"
+        vertical = f"abs(sin(({cycle}+1)*78.233))"
+        travel = "main_w+overlay_w"
+        x = (f"if(gte({direction},0.5),"
+             f"-overlay_w+{p}*({travel}),main_w-{p}*({travel}))")
+        y = (f"(main_h-overlay_h)*if(gte({vertical},0.5),"
+             f"0.10+0.80*{p},0.90-0.80*{p})")
+        return x, y
     
     def run(self):
         start_t = time.time() 
@@ -2605,9 +2738,30 @@ class SingleRenderThread(QThread):
                     filter_chains.append(f"[{logo_idx}:v] format=rgba,scale=iw*{logo_scale:.3f}:ih*{logo_scale:.3f},colorchannelmixer=aa={logo_opacity:.3f} [logo_s]")
                 else:
                     filter_chains.append(f"[{logo_idx}:v] format=rgba,colorchannelmixer=aa={logo_opacity:.3f} [logo_s]")
-                filter_chains.append(f"{last_vid_out}[logo_s] overlay=x={lx}:y={ly}:shortest=1 [v_logo]")
+                random_logo = None
+                cross_text = None
+                if self.cfg.get("watermark_random") and self.cfg.get("watermark_kind") == "Tên kênh":
+                    cross_text = self._cross_watermark_overlay(
+                        self.cfg.get("watermark_orbit_sec", 30))
+                elif self.cfg.get("watermark_random"):
+                    random_logo = self._random_watermark_overlay(
+                        self._total_dur, self.cfg.get("watermark_visible_sec", 4),
+                        f"logo|{self.vp}|{self._total_dur:.3f}")
+                if cross_text:
+                    rx, ry = cross_text
+                    filter_chains.append(
+                        f"{last_vid_out}[logo_s] overlay=x='{rx}':y='{ry}':shortest=1 [v_logo]")
+                    self.log.emit("   🏷️ Tên kênh chạy chéo chậm, ngẫu nhiên hướng và cắt qua giữa màn hình.\n")
+                elif random_logo:
+                    rx, ry, renable, rcount = random_logo
+                    filter_chains.append(
+                        f"{last_vid_out}[logo_s] overlay=x='{rx}':y='{ry}':"
+                        f"enable='{renable}':shortest=1 [v_logo]")
+                    self.log.emit(f"   🖼️ Logo hiện ngẫu nhiên {rcount} lần, tự đổi vị trí.\n")
+                else:
+                    filter_chains.append(f"{last_vid_out}[logo_s] overlay=x={lx}:y={ly}:shortest=1 [v_logo]")
+                    self.log.emit(f"   🖼️ Đã chèn logo tại x={lx}, y={ly}, scale={logo_scale:.3f}\n")
                 last_vid_out = "[v_logo]"
-                self.log.emit(f"   🖼️ Đã chèn logo tại x={lx}, y={ly}, scale={logo_scale:.3f}\n")
             except Exception as e:
                 self.log.emit(f"⚠️ Lỗi chèn logo vào filter chain, bỏ qua logo: {e}\n")
 
@@ -2622,9 +2776,19 @@ class SingleRenderThread(QThread):
             na = max(0.0, min(1.0, float(self.cfg.get("watermark_name_opacity", .25))))
             nx, ny = int(self.cfg["watermark_name_x"]), int(self.cfg["watermark_name_y"])
             filter_chains.append(f"[{name_idx}:v]format=rgba,scale=iw*{ns:.3f}:ih*{ns:.3f},colorchannelmixer=aa={na:.3f}[name_s]")
-            filter_chains.append(f"{last_vid_out}[name_s]overlay=x={nx}:y={ny}:shortest=1[v_name]")
+            cross_name = None
+            if self.cfg.get("watermark_random"):
+                cross_name = self._cross_watermark_overlay(
+                    self.cfg.get("watermark_orbit_sec", 30))
+            if cross_name:
+                rx, ry = cross_name
+                filter_chains.append(
+                    f"{last_vid_out}[name_s]overlay=x='{rx}':y='{ry}':shortest=1[v_name]")
+                self.log.emit("   🏷️ Tên kênh chạy chéo chậm, ngẫu nhiên hướng và cắt qua giữa màn hình.\n")
+            else:
+                filter_chains.append(f"{last_vid_out}[name_s]overlay=x={nx}:y={ny}:shortest=1[v_name]")
+                self.log.emit(f"   🏷️ Đã chèn tên kênh tại x={nx}, y={ny}, scale={ns:.3f}\n")
             last_vid_out = "[v_name]"
-            self.log.emit(f"   🏷️ Đã chèn tên kênh tại x={nx}, y={ny}, scale={ns:.3f}\n")
 
         if escaped_srt and self.cfg.get("hardsub_en", True): 
             filter_chains.append(f"{last_vid_out} subtitles='{escaped_srt}':force_style='{style}' [vout]")
@@ -2987,7 +3151,7 @@ class ScalablePixmapItem(QGraphicsPixmapItem):
                     if hr.contains(event.pos()): self._resizing = True; self._handle = name; self._start_scene = event.scenePos(); self._start_scale = self.scale(); anchor = self._anchor_scene(name); self._start_diag = max(1.0, (self._start_scene - anchor).manhattanLength()); event.accept(); return
         super().mousePressEvent(event)
     def mouseMoveEvent(self, event):
-        if self._resizing: anchor = self._anchor_scene(self._handle); cur_diag = max(1.0, (event.scenePos() - anchor).manhattanLength()); ratio = cur_diag / self._start_diag; new_scale = max(0.1, min(10.0, self._start_scale * ratio)); self.setScale(new_scale); event.accept(); return
+        if self._resizing: anchor = self._anchor_scene(self._handle); cur_diag = max(1.0, (event.scenePos() - anchor).manhattanLength()); ratio = cur_diag / self._start_diag; new_scale = max(0.005, min(10.0, self._start_scale * ratio)); self.setScale(new_scale); event.accept(); return
         super().mouseMoveEvent(event)
     def mouseReleaseEvent(self, event):
         if self._resizing: self._resizing = False; event.accept(); return
@@ -3024,7 +3188,11 @@ class PreviewGraphicsView(QGraphicsView):
     def wheelEvent(self, event):
         item = self.scene().focusItem() or next(iter(self.scene().selectedItems()), None)
         if item and isinstance(item, (ScalablePixmapItem, ScalableTextItem)):
-            factor = 1.1 if event.angleDelta().y() > 0 else 0.9; new_scale = max(0.15, min(8.0, item.scale() * factor)); item.setScale(new_scale); event.accept()
+            factor = 1.1 if event.angleDelta().y() > 0 else 0.9
+            minimum = 0.005 if isinstance(item, ScalablePixmapItem) else 0.15
+            new_scale = max(minimum, min(8.0, item.scale() * factor))
+            item.setScale(new_scale)
+            event.accept()
         elif item and isinstance(item, DraggableBlurBox):
             delta = 10 if event.angleDelta().y() > 0 else -10; r = item.rect(); nw = max(20, r.width() + delta); nh = max(20, r.height() + delta); item.prepareGeometryChange(); item.setRect(0, 0, nw, nh); event.accept()
         else: super().wheelEvent(event)
@@ -3963,6 +4131,39 @@ class SingleSeriesRenderWidget(QWidget):
         name_row.addWidget(self.spn_name_transparency)
         logo_lay.addLayout(name_row)
         logo_lay.addWidget(QLabel("0%: rõ hoàn toàn · 100%: vô hình", styleSheet="color:#6F8DB4; font-size:8px;"))
+
+        self.chk_watermark_random = QCheckBox("Logo nhảy 4 góc · chữ chạy xuyên màn hình")
+        self.chk_watermark_random.setChecked(
+            self.settings.value("watermark_random", False, type=bool))
+        logo_lay.addWidget(self.chk_watermark_random)
+        self.cmb_watermark_motion = QComboBox()
+        self.cmb_watermark_motion.addItems(["Logo 4 góc · chữ chạy xuyên"])
+        self.cmb_watermark_motion.setCurrentText(str(
+            self.settings.value("watermark_motion", "Logo 4 góc · chữ chạy xuyên")))
+        self.cmb_watermark_motion.setVisible(False)
+        random_row = QHBoxLayout()
+        random_row.addWidget(QLabel("Mỗi lần hiện:"))
+        self.spn_watermark_visible = QSpinBox()
+        self.spn_watermark_visible.setRange(1, 15)
+        self.spn_watermark_visible.setSuffix(" giây")
+        self.spn_watermark_visible.setValue(
+            int(self.settings.value("watermark_visible_sec", 4)))
+        random_row.addWidget(self.spn_watermark_visible)
+        random_row.addStretch()
+        logo_lay.addLayout(random_row)
+        orbit_row = QHBoxLayout()
+        orbit_row.addWidget(QLabel("Chữ chạy hết màn hình:"))
+        self.spn_watermark_orbit = QSpinBox()
+        self.spn_watermark_orbit.setRange(12, 120)
+        self.spn_watermark_orbit.setSuffix(" giây")
+        self.spn_watermark_orbit.setValue(
+            int(self.settings.value("watermark_orbit_sec", 30)))
+        orbit_row.addWidget(self.spn_watermark_orbit)
+        orbit_row.addStretch()
+        logo_lay.addLayout(orbit_row)
+        logo_lay.addWidget(QLabel(
+            "Ảnh logo nhảy 4 góc; chữ chạy chéo chậm và cắt qua giữa màn hình.",
+            styleSheet="color:#6F8DB4; font-size:8px; border:none;"))
 
         lgrow = QHBoxLayout(); self.logo_input = QLineEdit(self.settings.value("logo_path", "")); self.logo_input.setPlaceholderText("Chọn ảnh logo PNG...")
         bg2 = QPushButton("Chọn"); bg2.setFixedWidth(58); bg2.clicked.connect(self._select_logo)
@@ -5731,6 +5932,10 @@ class SingleSeriesRenderWidget(QWidget):
             # Thiết kế cũ chưa có độ trong suốt: giữ nguyên logo rõ như trước.
             self.spn_watermark_transparency.setValue(int(d.get("watermark_transparency", 0)))
             self.spn_name_transparency.setValue(int(d.get("watermark_name_transparency", 75)))
+            self.chk_watermark_random.setChecked(bool(d.get("watermark_random", False)))
+            self.spn_watermark_visible.setValue(int(d.get("watermark_visible_sec", 4)))
+            self.cmb_watermark_motion.setCurrentText("Logo 4 góc · chữ chạy xuyên")
+            self.spn_watermark_orbit.setValue(int(d.get("watermark_orbit_sec", 30)))
             self.chk_flip.setChecked(bool(d.get("bp_flip", False)))
             self.chk_zoom.setChecked(bool(d.get("bp_zoom", False)))
             self.chk_color.setChecked(bool(d.get("bp_color", False)))
@@ -5789,17 +5994,65 @@ class SingleSeriesRenderWidget(QWidget):
 
     # ============ PREVIEW TRỰC TIẾP TRÊN CARD ============
     def _load_preview(self, video_path):
-        try:
-            self.media_player.setSource(QUrl.fromLocalFile(video_path))
-            self.media_player.pause()
+        old = getattr(self, "_preview_source_worker", None)
+        if old is not None and old.isRunning():
+            old.requestInterruption()
+        self.media_player.stop()
+        self.media_player.setSource(QUrl())
+        self._preview_requested_source = video_path
+        self._preview_pending = True
+        self._preview_play_requested = False
+        if self.selected_card:
+            self.selected_card.btn_card_play.setText("…")
+            self.selected_card.set_media_position(0, 0)
+        worker = PreviewSourceThread(video_path, self)
+        self._preview_source_worker = worker
+        if not hasattr(self, "_preview_workers"):
+            self._preview_workers = set()
+            QApplication.instance().aboutToQuit.connect(self._stop_preview_workers)
+        self._preview_workers.add(worker)
+        worker.ready.connect(self._preview_source_ready)
+        worker.finished.connect(lambda w=worker: self._preview_worker_finished(w))
+        worker.start()
+
+    def _stop_preview_workers(self):
+        workers = list(getattr(self, "_preview_workers", ()))
+        for worker in workers:
+            worker.requestInterruption()
+        for worker in workers:
+            worker.wait()
+
+    def _preview_worker_finished(self, worker):
+        self._preview_workers.discard(worker)
+        if self._preview_source_worker is worker:
+            self._preview_source_worker = None
+        worker.deleteLater()
+
+    def _preview_source_ready(self, original, playable, error):
+        if original != getattr(self, "_preview_requested_source", None):
+            return
+        self._preview_pending = False
+        if error:
+            self._log(f"⚠️ Không chuẩn bị được video xem trước: {error}")
             if self.selected_card:
                 self.selected_card.btn_card_play.setText("▶")
-                self.selected_card.set_media_position(0, 0)
-        except Exception as e:
-            self._log(f"⚠️ Không mở được preview: {e}")
+            return
+        self.media_player.setSource(QUrl.fromLocalFile(playable))
+        if playable != original:
+            self._log("▶ AV1: dùng bản H.264 nhẹ để xem trước; xuất bằng video gốc.")
+        if self._preview_play_requested:
+            self.media_player.play()
+        else:
+            self.media_player.pause()
+        if self.selected_card:
+            self.selected_card.btn_card_play.setText("⏸" if self._preview_play_requested else "▶")
 
     def release_completed_series_files(self):
         """Nhả mọi handle của bộ đã hoàn tất để thư mục có thể được xóa."""
+        self._preview_requested_source = None
+        self._preview_pending = False
+        for worker in getattr(self, "_preview_workers", ()):
+            worker.requestInterruption()
         try:
             self.media_player.stop()
             self.media_player.setSource(QUrl())
@@ -5823,6 +6076,10 @@ class SingleSeriesRenderWidget(QWidget):
         from PyQt6.QtMultimedia import QMediaPlayer as _QMP
         card = self.selected_card
         if not card:
+            return
+        if getattr(self, "_preview_pending", False):
+            self._preview_play_requested = not self._preview_play_requested
+            card.btn_card_play.setText("…" if self._preview_play_requested else "▶")
             return
         if self.media_player.playbackState() == _QMP.PlaybackState.PlayingState:
             self.media_player.pause()
@@ -6076,6 +6333,10 @@ class SingleSeriesRenderWidget(QWidget):
             self.settings.setValue("watermark_text", self.watermark_text.text())
             self.settings.setValue("watermark_name_transparency", self.spn_name_transparency.value())
             self.settings.setValue("watermark_transparency", self.spn_watermark_transparency.value())
+            self.settings.setValue("watermark_random", self.chk_watermark_random.isChecked())
+            self.settings.setValue("watermark_visible_sec", self.spn_watermark_visible.value())
+            self.settings.setValue("watermark_motion", self.cmb_watermark_motion.currentText())
+            self.settings.setValue("watermark_orbit_sec", self.spn_watermark_orbit.value())
             # Overlay PNG cố ý KHÔNG lưu vào QSettings.
             # Nó chỉ thuộc design_config của card trong phiên hiện tại.
             self.settings.setValue("bp_blur_en", self.chk_blur.isChecked())
@@ -6097,6 +6358,10 @@ class SingleSeriesRenderWidget(QWidget):
             "watermark_name_pos": name_pos,
             "watermark_name_transparency": self.spn_name_transparency.value(),
             "watermark_transparency": self.spn_watermark_transparency.value(),
+            "watermark_random": self.chk_watermark_random.isChecked(),
+            "watermark_visible_sec": self.spn_watermark_visible.value(),
+            "watermark_motion": self.cmb_watermark_motion.currentText(),
+            "watermark_orbit_sec": self.spn_watermark_orbit.value(),
             "SW": SW, "SH": SH,
             "subbox_en": subbox_en, "subbox_color": subbox_color,
             "subbox_color_name": self.cb_subbox_color.currentText(),
@@ -6189,6 +6454,10 @@ class SingleSeriesRenderWidget(QWidget):
             "watermark_name_x": nx, "watermark_name_y": ny, "watermark_name_scale": nscale,
             "watermark_name_opacity": 1.0 - max(0, min(100, int(design.get("watermark_name_transparency", 75)))) / 100.0,
             "logo_opacity": 1.0 - max(0, min(100, int(design.get("watermark_transparency", 0)))) / 100.0,
+            "watermark_random": bool(design.get("watermark_random", False)),
+            "watermark_visible_sec": max(1, int(design.get("watermark_visible_sec", 4))),
+            "watermark_motion": "Logo 4 góc · chữ chạy xuyên",
+            "watermark_orbit_sec": max(12, int(design.get("watermark_orbit_sec", 30))),
             "scene_w": int(W), "scene_h": int(H),
             "blur_en": design["bp_blur_en"], "blur_list": design["blur_list"],
             "frame_en": design["bp_frame_en"], "frame_path": design["frame_path"],
