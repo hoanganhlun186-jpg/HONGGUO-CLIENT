@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSettings, QTimer, QThread, pyqtSignal
 
 from series_queue import QueueMessageBox as QMessageBox
+from series_queue import dubbed_video_path, find_original_video
 
 
 def _valid_video_output(path):
@@ -128,9 +129,9 @@ def _load_dub_voices(lang="vi", source="capcut"):
             ]
         else:
             raw = [
+                ("Ngọc Huyền",           "b4ZufWX6ERjMnYzGfcPr8q"),
                 ("Thư Review",           "orBfJ4Q68FyVbckjJgDvkj"),
                 ("Phật Pháp",            "8u97ewbLyV5dwePspwJY1w"),
-                ("Ngọc Huyền",           "mhsL3CPLxmLYdSTKp3GANz"),
                 ("Minh Anh",             "cZgBA3YXc4tD8QiLJDvr4z"),
                 ("Quang Anh",            "24oEtXGic7NhDjXzmDbDvt"),
                 ("Adam 3",               "5r2MVjMfzwsSDzTpaLjbY9"),
@@ -1193,10 +1194,8 @@ class DubFeatureWidget(QWidget):
             # A hard reset can leave a truncated *_dubbed file. Do not use that
             # broken file as both input and output; fall back to the original.
             stem, ext = os.path.splitext(path)
-            if stem.endswith("_dubbed") and not _valid_video_output(path):
-                original = stem[:-len("_dubbed")] + ext
-                if os.path.isfile(original):
-                    return original
+            if stem.lower().endswith("_dubbed") and not _valid_video_output(path):
+                return find_original_video(stem[:-len("_dubbed")], ext) or path
             return path
 
         files = []
@@ -1544,12 +1543,12 @@ class DubFeatureWidget(QWidget):
             return False
 
         if self._auto_dub_on:
-            stem = os.path.splitext(video_path)[0]
-            if stem.endswith("_dubbed"):
+            stem, ext = os.path.splitext(video_path)
+            if stem.lower().endswith("_dubbed"):
                 return True
-            dub = self._dubbed_for(video_path)
-            if os.path.exists(dub):
+            if _valid_video_output(self._dubbed_for(video_path)):
                 return True
+            dub = stem + "_dubbed.mp4"
             # Không có câu thoại nhưng track "lồng tiếng" vẫn phải tuân theo
             # mức tiếng gốc người dùng đặt cho luồng lồng (0%, 10%, ...).
             # Track audio_goc được tách riêng từ video nguồn nên luôn giữ 100%.
@@ -1569,7 +1568,7 @@ class DubFeatureWidget(QWidget):
                            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                            "-movflags", "+faststart", dub]
                     self._log(f"🔇 {os.path.basename(video_path)}: tập không thoại → track lồng tiếng tắt tiếng gốc.")
-                elif abs(orig_v - 1.0) < 0.001:
+                elif abs(orig_v - 1.0) < 0.001 and ext.lower() == ".mp4":
                     shutil.copyfile(video_path, dub)
                     self._log(f"🔇 {os.path.basename(video_path)}: tập không thoại → track lồng tiếng giữ tiếng gốc 100%.")
                     return True
@@ -1584,10 +1583,12 @@ class DubFeatureWidget(QWidget):
 
                 proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       startupinfo=si, text=True, errors="ignore")
-                if proc.returncode != 0 or not os.path.exists(dub):
-                    self._log(f"⚠️ {os.path.basename(video_path)}: chỉnh tiếng gốc lỗi, copy trần video.")
-                    shutil.copyfile(video_path, dub)
+                if proc.returncode != 0 or not os.path.isfile(dub):
+                    raise RuntimeError("FFmpeg không xuất được bản lồng MP4")
             except Exception as e:
+                if ext.lower() != ".mp4":
+                    self._log(f"⚠️ {os.path.basename(video_path)}: lỗi tạo bản lồng MP4 ({e}).")
+                    return False
                 self._log(f"⚠️ {os.path.basename(video_path)}: lỗi tạo _dubbed ({e}), copy trần.")
                 try:
                     shutil.copyfile(video_path, dub)
@@ -1676,17 +1677,25 @@ class DubFeatureWidget(QWidget):
             return
         self._save_settings()
         self._arm_global_stop()
+        # Nút tách sub riêng vẫn tôn trọng đúng động cơ người dùng đã chọn.
+        # Tự chuyển CapCut -> Whisper chỉ áp dụng cho quy trình Làm tất cả.
+        self._auto_whisper_fallback = False
         self._chain_after_stt = None
         self._start_stt(files)
 
-    def _start_stt(self, files):
+    def _start_stt(self, files, force_whisper=False, fallback_state=None):
         self._log(f"① Tách phụ đề {len(files)} video...")
         self._set_buttons_enabled(False)
         self._start_card_poll()
         self._stt_files = list(files)
         src = self.cmb_stt_src.currentText()
 
-        use_whisper = self.cmb_stt_engine.currentText().startswith("💻")
+        use_whisper = bool(force_whisper) or self.cmb_stt_engine.currentText().startswith("💻")
+        self._stt_engine_is_whisper = use_whisper
+        self._stt_fallback_state = fallback_state
+        # CapCut đã tính xong các tập lỗi trong thanh tổng. Lượt Whisper dự
+        # phòng chỉ cập nhật tiến độ riêng, không cộng trùng vào thanh tổng.
+        self._stt_count_total_progress = fallback_state is None
         if use_whisper:
             # Chỉ cần class tồn tại là cho chạy. WhisperSttThread.run() tự lo
             # kiểm tra thư viện, TỰ TẢI gói whisper_libs từ Drive rồi import lại.
@@ -1731,7 +1740,8 @@ class DubFeatureWidget(QWidget):
             # Đẩy phần chênh lệch số file xong vào thanh TỔNG
             prev = getattr(self, "_stt_done_prev", 0)
             if done > prev:
-                self._total_step(done - prev, stage="Tách sub")
+                if getattr(self, "_stt_count_total_progress", True):
+                    self._total_step(done - prev, stage="Tách sub")
                 self._stt_done_prev = done
 
     def _on_stt_finished(self, ok, failed):
@@ -1742,10 +1752,50 @@ class DubFeatureWidget(QWidget):
             return
         if getattr(self.host, "_batch_managed", False) and getattr(self.host, "_batch_result", None) is not None:
             return
+
+        was_whisper = bool(getattr(self, "_stt_engine_is_whisper", False))
+        fallback_state = getattr(self, "_stt_fallback_state", None)
+
+        # Khi chạy toàn bộ quy trình bằng CapCut, chỉ những tập CapCut đã thử
+        # hết số lần mà vẫn thất bại mới được chuyển sang Whisper.
+        if (not was_whisper and failed > 0
+                and getattr(self, "_auto_whisper_fallback", False)):
+            failed_files = list(getattr(self._stt_thread, "failed_paths", []) or [])
+            if not failed_files:
+                # Tương thích với bản SttBatchThread cũ: dò lại tập chưa có SRT.
+                failed_files = []
+                for vp in getattr(self, "_stt_files", []):
+                    srt, _lang = self._find_existing_srt(vp)
+                    if not srt:
+                        failed_files.append(vp)
+            if failed_files and WhisperSttThread is not None:
+                capcut_ok = max(0, len(getattr(self, "_stt_files", [])) - len(failed_files))
+                self._log(
+                    f"⚠️ CapCut thất bại {len(failed_files)} tập → "
+                    "tự chuyển các tập này sang Whisper.")
+                for vp in failed_files:
+                    self._log(f"   🧠 Whisper dự phòng: {os.path.basename(vp)}")
+                self._start_stt(
+                    failed_files,
+                    force_whisper=True,
+                    fallback_state={"capcut_ok": capcut_ok,
+                                    "original_total": len(getattr(self, "_stt_files", []))})
+                return
+            if failed_files and WhisperSttThread is None:
+                self._log("❌ CapCut có tập lỗi nhưng module Whisper không khả dụng; "
+                          "tiếp tục quy trình với kết quả CapCut hiện có.")
+
+        if was_whisper and fallback_state:
+            ok = int(fallback_state.get("capcut_ok", 0)) + int(ok)
+            failed = int(failed)
+            self._log(f"🧠 Whisper dự phòng hoàn tất: tổng cộng {ok} ok, {failed} lỗi.")
+            self._stt_fallback_state = None
+
         self.bar_stt.setValue(100)
         self._log(f"✅ Tách sub xong: {ok} ok, {failed} lỗi.")
         self._set_buttons_enabled(True)
         chain = getattr(self, "_chain_after_stt", None)
+        self._chain_after_stt = None
         if chain:
             chain(ok, failed)
         else:
@@ -2150,6 +2200,7 @@ class DubFeatureWidget(QWidget):
             return
         self._save_settings()
         self._auto_dub_on = self.chk_auto_dub.isChecked()
+        self._auto_whisper_fallback = False
         videos = [vp for vp, _r in self._bad_found]
         self._fix_only_mode = True
         self._render_after_dub = False
@@ -2161,9 +2212,9 @@ class DubFeatureWidget(QWidget):
 
     def _dubbed_for(self, video_path):
         stem, ext = os.path.splitext(video_path)
-        if stem.endswith("_dubbed"):
+        if stem.lower().endswith("_dubbed"):
             return video_path
-        return stem + "_dubbed" + ext
+        return dubbed_video_path(stem, ext)
 
     def _final_for(self, video_path):
         stem, _ext = os.path.splitext(video_path)
@@ -2182,7 +2233,7 @@ class DubFeatureWidget(QWidget):
             if srt and self._srt_is_empty(srt):
                 self._prepare_no_dialogue(video_path, srt)
             else:
-                return "chưa có sub Việt (dịch lỗi/chưa dịch)"
+                return "chưa có phụ đề nguồn" if not srt else "chưa có sub Việt (dịch lỗi/chưa dịch)"
         if getattr(self, "_auto_dub_on", False):
             dub = self._dubbed_for(video_path)
             if not _valid_video_output(dub):
@@ -2268,10 +2319,18 @@ class DubFeatureWidget(QWidget):
 
         self._verify_round += 1
         self._log(f"🔁 RETRY vòng {self._verify_round}/{self._MAX_VERIFY_RETRY} "
-                  f"cho {len(bad)} tập lỗi (làm lại dịch → lồng tiếng)...")
+                  f"cho {len(bad)} tập lỗi (tách sub → dịch → lồng tiếng nếu cần)...")
         self._start_verify_retry([vp for vp, _r in bad])
 
     def _start_verify_retry(self, videos):
+        need_stt = [vp for vp in videos if not self._find_existing_srt(vp)[0]]
+        if need_stt:
+            self._chain_after_stt = lambda _ok, _failed: self._retry_with_subtitles(videos)
+            self._start_stt(need_stt)
+        else:
+            self._retry_with_subtitles(videos)
+
+    def _retry_with_subtitles(self, videos):
         self._translate_failed.clear()
         self._dub_queue = []
         self._dub_running = False
@@ -2281,12 +2340,11 @@ class DubFeatureWidget(QWidget):
 
         for vp in videos:
             vi = self._vi_srt_for(vp)
-            srt0, _l0 = self._find_existing_srt(vp)
-            if (srt0 and self._srt_is_empty(srt0)) or (os.path.exists(vi) and self._srt_is_empty(vi)):
-                self._prepare_no_dialogue(vp, srt0 or vi)
+            srt, lang = self._find_existing_srt(vp)
+            if srt and self._srt_is_empty(srt):
+                self._prepare_no_dialogue(vp, srt)
                 continue
             if not os.path.exists(vi):
-                srt, lang = self._find_existing_srt(vp)
                 if srt and lang != self._target_lang():
                     need_translate.append((vp, srt))
                 elif srt and lang == self._target_lang() and srt != vi:
@@ -2298,8 +2356,7 @@ class DubFeatureWidget(QWidget):
                     except Exception:
                         self._log(f"⏭ {os.path.basename(vp)}: không copy được sub.")
                 else:
-                    self._log(f"⏭ {os.path.basename(vp)}: không có srt nguồn để dịch lại → bỏ.")
-                    self._skip_from_render.add(vp)
+                    self._log(f"⚠️ {os.path.basename(vp)}: vẫn chưa tách được phụ đề nguồn.")
             else:
                 if self._auto_dub_on:
                     need_dub_only.append(vp)
@@ -2390,6 +2447,9 @@ class DubFeatureWidget(QWidget):
 
     def _run_full_pipeline(self, all_series=False):
         self._arm_global_stop()
+        # Nếu CapCut tách sub thất bại sau toàn bộ lượt retry, tự chuyển riêng
+        # các tập lỗi sang Whisper rồi mới đi tiếp sang dịch/lồng/render.
+        self._auto_whisper_fallback = True
         if getattr(self.host, "_batch_managed", False):
             all_series = False
             self.chk_auto_render.setChecked(True)
@@ -2522,7 +2582,7 @@ class DubFeatureWidget(QWidget):
                 for vp in need_stt:
                     srt, lang = self._find_existing_srt(vp)
                     if not srt:
-                        self._log(f"⚠️ {os.path.basename(vp)}: tách sub thất bại, bỏ qua.")
+                        self._log(f"⚠️ {os.path.basename(vp)}: chưa tách được phụ đề nguồn.")
                         continue
                     if self._srt_is_empty(srt):
                         self._prepare_no_dialogue(vp, srt)

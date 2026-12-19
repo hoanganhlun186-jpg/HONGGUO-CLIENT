@@ -21,6 +21,7 @@
 ═══════════════════════════════════════════════════════════
 """
 import os, traceback, sys, zipfile, urllib.request
+from importlib.util import find_spec
 from PyQt6.QtCore import QThread, pyqtSignal
 
 # ═══════════════════════════════════════════════════════════════════
@@ -111,13 +112,14 @@ _MODEL_CACHE = {}
 
 
 def _pick_device():
-    """Tự dò: có CUDA (GPU NVIDIA) thì dùng, không thì CPU.
-    Trả về (device, compute_type)."""
+    """Chọn kiểu tính toán được CTranslate2 hỗ trợ trên GPU."""
     try:
         import ctranslate2
         if ctranslate2.get_cuda_device_count() > 0:
-            # float16 nhanh & nhẹ VRAM trên GPU
-            return "cuda", "float16"
+            supported = ctranslate2.get_supported_compute_types("cuda")
+            for compute in ("float16", "int8_float32", "float32"):
+                if compute in supported:
+                    return "cuda", compute
     except Exception:
         pass
     # CPU: int8 nhẹ RAM & nhanh hơn float32 đáng kể, độ chính xác gần như
@@ -125,17 +127,50 @@ def _pick_device():
     return "cpu", "int8"
 
 
-def _get_model(model_name, progress=None):
+def _add_cuda_library_paths():
+    """Cho CTranslate2 tìm DLL của các gói NVIDIA đã cài trên Windows."""
+    if sys.platform != "win32":
+        return
+    paths = os.get_exec_path()
+    for package in ("nvidia.cublas", "nvidia.cudnn"):
+        try:
+            spec = find_spec(package)
+        except ModuleNotFoundError:
+            continue
+        if spec is None:
+            continue
+        for location in spec.submodule_search_locations or ():
+            bin_dir = os.path.join(location, "bin")
+            if os.path.isdir(bin_dir) and bin_dir not in paths:
+                paths.append(bin_dir)
+    os.environ["PATH"] = os.pathsep.join(paths)
+
+
+def _get_model(model_name, progress=None, *, cpu_only=False):
     """Nạp (hoặc lấy từ cache) WhisperModel. Lần đầu sẽ TẢI model về máy
     (~small 480MB / medium 1.5GB / large-v3 3GB) rồi lưu lại dùng mãi."""
-    device, compute = _pick_device()
+    cpu_key = (model_name, "cpu", "int8")
+    if cpu_key in _MODEL_CACHE:
+        return _MODEL_CACHE[cpu_key], "cpu"
+    device, compute = ("cpu", "int8") if cpu_only else _pick_device()
     key = (model_name, device, compute)
     if key in _MODEL_CACHE:
         return _MODEL_CACHE[key], device
+    if device == "cuda":
+        _add_cuda_library_paths()
     if progress:
         progress(f"⏳ Nạp model Whisper '{model_name}' ({device}, {compute})... "
                  f"(lần đầu sẽ tải model về máy, hãy đợi)")
-    model = WhisperModel(model_name, device=device, compute_type=compute)
+    try:
+        model = WhisperModel(model_name, device=device, compute_type=compute)
+    except (RuntimeError, ValueError) as exc:
+        if device != "cuda" or (
+            isinstance(exc, ValueError) and "compute type" not in str(exc).lower()
+        ):
+            raise
+        if progress:
+            progress(f"⚠️ Không nạp được Whisper trên GPU ({exc}). Thử lại bằng CPU.")
+        return _get_model(model_name, progress, cpu_only=True)
     _MODEL_CACHE[key] = model
     return model, device
 
@@ -170,20 +205,28 @@ def _write_srt(segments, srt_path):
     return n
 
 
-def transcribe_one(video_path, model_name="small", src_lang="zh",
-                   progress=None):
-    """Tách phụ đề 1 video → ghi <base>.srt cạnh video.
-    Trả về (ok: bool, so_dong: int). so_dong=0 nghĩa tập không thoại."""
-    model, device = _get_model(model_name, progress)
-    lang = _LANG_MAP.get(src_lang, src_lang)  # 'zh-CN' -> 'zh'
-    name = os.path.basename(video_path)
-    if progress:
-        progress(f"🎧 [{device}] Đang nghe: {name}")
+def _has_audio_stream(video_path):
+    """Trả về False khi file chắc chắn không có luồng âm thanh.
 
+    faster-whisper/PyAV có thể phát sinh ``IndexError: tuple index out of
+    range`` nếu nhận một MP4 chỉ có hình. Kiểm tra bằng chính PyAV trước khi
+    nạp model giúp coi trường hợp này là video không thoại, không phải lỗi STT.
+    Nếu PyAV không đọc được metadata thì trả về True để luồng lỗi bình thường
+    phía dưới vẫn ghi được nguyên nhân thật.
+    """
+    try:
+        import av
+        with av.open(video_path) as container:
+            return any(stream.type == "audio" for stream in container.streams)
+    except Exception:
+        return True
+
+
+def _transcribe_to_srt(model, video_path, lang, srt_path):
     # vad_filter=True → dùng Silero VAD tự lọc đoạn không có giọng người
     # (nhạc nền, tiếng động), nên KHÔNG bị cắt nhầm giữa câu. Đây chính là
     # cái CapCut/silencedetect không làm được với drama có nhạc nền.
-    segments, info = model.transcribe(
+    segments, _info = model.transcribe(
         video_path,
         language=lang,
         vad_filter=True,
@@ -191,9 +234,37 @@ def transcribe_one(video_path, model_name="small", src_lang="zh",
         beam_size=5,
     )
 
-    base, _ext = os.path.splitext(video_path)
-    srt_path = base + ".srt"
-    n = _write_srt(segments, srt_path)
+    return _write_srt(segments, srt_path)
+
+
+def transcribe_one(video_path, model_name="small", src_lang="zh",
+                   progress=None):
+    """Tách phụ đề 1 video → ghi <base>.srt cạnh video.
+    Trả về (ok: bool, so_dong: int). so_dong=0 nghĩa tập không thoại."""
+    name = os.path.basename(video_path)
+    srt_path = os.path.splitext(video_path)[0] + ".srt"
+    if not _has_audio_stream(video_path):
+        # Tạo SRT rỗng để pipeline nhận diện "không thoại" và tiếp tục sang
+        # các bước sau, thay vì thử Whisper rồi làm dừng cả bộ.
+        with open(srt_path, "w", encoding="utf-8") as f:
+            f.write("")
+        if progress:
+            progress(f"🔇 {name}: video không có âm thanh → đánh dấu không thoại.")
+        return True, 0
+
+    model, device = _get_model(model_name, progress)
+    lang = _LANG_MAP.get(src_lang, src_lang)
+    if progress:
+        progress(f"🎧 [{device}] Đang nghe: {name}")
+    try:
+        n = _transcribe_to_srt(model, video_path, lang, srt_path)
+    except RuntimeError as exc:
+        if device != "cuda":
+            raise
+        if progress:
+            progress(f"⚠️ GPU lỗi khi nghe {name} ({exc}). Thử lại bằng CPU.")
+        model, _device = _get_model(model_name, progress, cpu_only=True)
+        n = _transcribe_to_srt(model, video_path, lang, srt_path)
     if progress:
         if n == 0:
             progress(f"🔇 {name}: không phát hiện thoại (tập không lời).")

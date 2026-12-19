@@ -306,7 +306,7 @@ def _clamp_edge_rate(rate_pct):
 # ==========================================
 # CẤU HÌNH SERVER & PHIÊN BẢN
 # ==========================================
-APP_VERSION = "1.0.104"
+APP_VERSION = "1.0.105"
 SERVER_URL = "http://163.61.182.119:8000"
 GITHUB_REPO = "anhstudiovn/hongguo-downloader"  # đổi thành repo thật của bạn
 
@@ -2905,6 +2905,10 @@ class SttBatchThread(QThread):
         self.use_trans  = False
         self.stt_workers = max(1, int(stt_workers))
         self._stop      = False
+        # Để luồng điều phối biết chính xác tập nào CapCut thất bại và chỉ
+        # chuyển riêng các tập đó sang Whisper, thay vì chạy lại cả bộ.
+        self.successful_paths = []
+        self.failed_paths = []
 
     def stop(self):
         self._stop = True
@@ -2926,6 +2930,7 @@ class SttBatchThread(QThread):
             client = CapCutClient()
         except Exception as e:
             self.progress_signal.emit(f"❌ Không khởi tạo được CapCutClient: {e}")
+            self.failed_paths = list(self.file_paths)
             self.finished_signal.emit(0, len(self.file_paths))
             return
 
@@ -3013,13 +3018,19 @@ class SttBatchThread(QThread):
         with ThreadPoolExecutor(max_workers=self.stt_workers) as ex:
             futs = {ex.submit(_process_one, i, fp): i for i, fp in enumerate(self.file_paths)}
             for fut in as_completed(futs):
+                fp = self.file_paths[futs[fut]]
                 if self._stop:
                     self.progress_signal.emit("🛑 Đã dừng bởi người dùng.")
                 try:
-                    if fut.result(): ok += 1
-                    else: failed += 1
+                    if fut.result():
+                        ok += 1
+                        self.successful_paths.append(fp)
+                    else:
+                        failed += 1
+                        self.failed_paths.append(fp)
                 except Exception as e:
                     failed += 1
+                    self.failed_paths.append(fp)
                     self.progress_signal.emit(f"⚠️ Lỗi luồng: {str(e)[:80]}")
                 self.pct_signal.emit(int((ok + failed) / _total * 100))
 

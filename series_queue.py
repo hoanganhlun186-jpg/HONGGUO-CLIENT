@@ -9,6 +9,24 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTabWidget,
     QPushButton, QLabel, QInputDialog, QMessageBox)
 
 
+def dubbed_video_path(stem, source_ext):
+    """Use the dubber's MP4 output, with support for existing legacy files."""
+    mp4 = stem + "_dubbed.mp4"
+    legacy = stem + "_dubbed" + source_ext
+    if source_ext.lower() != ".mp4" and not os.path.isfile(mp4) and os.path.isfile(legacy):
+        return legacy
+    return mp4
+
+
+def find_original_video(stem, preferred_ext):
+    """Find the original even when an intermediate uses a different container."""
+    for ext in (preferred_ext, ".mp4", ".mov", ".mkv", ".avi", ".ts", ".webm"):
+        path = stem + ext
+        if ext and os.path.isfile(path):
+            return path
+    return None
+
+
 def managed_host(parent):
     host = getattr(parent, 'host', parent)
     return host if getattr(host, '_batch_managed', False) else None

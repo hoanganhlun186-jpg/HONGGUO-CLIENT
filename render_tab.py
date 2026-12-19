@@ -30,6 +30,7 @@ from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
 
 from series_queue import QueueMessageBox as QMessageBox
+from series_queue import dubbed_video_path, find_original_video
 
 # Tiện ích dùng chung (ffmpeg path, codec, cờ ẩn cửa sổ). Ưu tiên lấy từ
 # shared_utils của app; nếu chạy lẻ không có thì tự fallback.
@@ -2144,10 +2145,7 @@ class ExportOriginalAudioThread(QThread):
         low = stem.lower()
         for suffix in ("_dubbed", "_final", "_rendered"):
             if low.endswith(suffix):
-                candidate = stem[:-len(suffix)] + ext
-                if os.path.isfile(candidate):
-                    return candidate
-                break
+                return find_original_video(stem[:-len(suffix)], ext) or video_path
         return video_path
 
     @staticmethod
@@ -2244,7 +2242,7 @@ class ExportSeparatedAudioThread(ExportOriginalAudioThread):
             original = self._original_source(selected)
             selected_stem, _ = os.path.splitext(selected)
             original_stem, original_ext = os.path.splitext(original)
-            dubbed_candidate = original_stem + "_dubbed" + original_ext
+            dubbed_candidate = dubbed_video_path(original_stem, original_ext)
             dubbed_source = (selected if selected_stem.lower().endswith("_dubbed")
                              else dubbed_candidate if os.path.isfile(dubbed_candidate)
                              else selected)
@@ -3523,7 +3521,7 @@ class EpisodeCard(QFrame):
                 break
         is_dub = bool(
             stem.lower().endswith("_dubbed")
-            or os.path.exists(base + "_dubbed" + ext)
+            or os.path.isfile(dubbed_video_path(base, ext))
             or os.path.exists(base + "_audio_long_tieng.m4a"))
         self.badge_translate.setVisible(has_vi)
         self.badge_voice.setVisible(is_dub)
@@ -3585,7 +3583,7 @@ class EpisodeCard(QFrame):
             if stem.lower().endswith(suffix):
                 orig_stem = stem[:-len(suffix)]
                 break
-        dubbed_video = orig_stem + "_dubbed" + ext
+        dubbed_video = dubbed_video_path(orig_stem, ext)
         video_sub = orig_stem + "_video_sub.mp4"
         audio_dub = orig_stem + "_audio_long_tieng.m4a"
         audio_original = orig_stem + "_audio_goc.m4a"
@@ -4891,7 +4889,7 @@ class SingleSeriesRenderWidget(QWidget):
 
         vi_path = base + "_vi.srt"
         raw_path = base + ".srt"
-        dubbed_path = base + "_dubbed" + ext
+        dubbed_path = dubbed_video_path(base, ext)
         final_path = base + "_final.mp4"
         video_sub_path = base + "_video_sub.mp4"
         audio_dub_path = base + "_audio_long_tieng.m4a"
@@ -5300,7 +5298,9 @@ class SingleSeriesRenderWidget(QWidget):
                 continue
             if low.endswith("_dubbed"):
                 base = stem[:-len("_dubbed")]
-                groups.setdefault(base, {})["dubbed"] = v
+                group = groups.setdefault(base, {})
+                if v.lower().endswith(".mp4") or "dubbed" not in group:
+                    group["dubbed"] = v
             elif low.endswith("_final"):
                 base = stem[:-len("_final")]
                 groups.setdefault(base, {})["final"] = v
@@ -6797,7 +6797,7 @@ class SingleSeriesRenderWidget(QWidget):
         source = getattr(self, "_separate_source_cards", {}).get(source_key, source_key + ".mp4")
         stem = source_key
         ext = os.path.splitext(source)[1] or ".mp4"
-        original = stem + ext
+        original = find_original_video(stem, ext) or stem + ext
         video_sub = stem + "_video_sub.mp4"
         audio_dub = stem + "_audio_long_tieng.m4a"
         audio_original = stem + "_audio_goc.m4a"
@@ -6809,7 +6809,7 @@ class SingleSeriesRenderWidget(QWidget):
                          if self._live_key(getattr(item, "video_path", "")) == source_key), None)
             if card is not None:
                 card.replace_video_source(video_sub)
-        candidates = {original, stem + "_dubbed" + ext}
+        candidates = {original, dubbed_video_path(stem, os.path.splitext(original)[1])}
         removed = []
         for path in candidates:
             low = os.path.basename(path).lower()
@@ -7029,8 +7029,8 @@ class SingleSeriesRenderWidget(QWidget):
                 source_key = self._live_key(card.video_path)
                 stem = source_key
                 ext = os.path.splitext(card.video_path)[1] or ".mp4"
-                original = stem + ext
-                dubbed = stem + "_dubbed" + ext
+                original = find_original_video(stem, ext) or stem + ext
+                dubbed = dubbed_video_path(stem, os.path.splitext(original)[1])
                 self._separate_render_ready_sources.add(source_key)
                 existing_audio = [stem + "_audio_long_tieng.m4a", stem + "_audio_goc.m4a"]
                 if all(os.path.isfile(path) and os.path.getsize(path) > 1024
