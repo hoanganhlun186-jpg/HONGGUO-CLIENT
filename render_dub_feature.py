@@ -108,6 +108,9 @@ def _pekka_voice_matches_language(voice, lang):
                          str(voice.get("id", "")).lower()))
 
 
+NGOC_HUYEN_PEKKA_ID = "jsixHF1yR5SgPKTuP2j4fz"
+
+
 def _load_dub_voices(lang="vi", source="capcut"):
     """Nạp danh sách giọng theo nguồn. Trả về list các cặp (tên_hiển_thị, giá_trị_đầy_đủ):
        - tên_hiển_thị: chỉ tên gọn để hiện trong dropdown
@@ -129,7 +132,7 @@ def _load_dub_voices(lang="vi", source="capcut"):
             ]
         else:
             raw = [
-                ("Ngọc Huyền",           "b4ZufWX6ERjMnYzGfcPr8q"),
+                ("Ngọc Huyền",           NGOC_HUYEN_PEKKA_ID),
                 ("Thư Review",           "orBfJ4Q68FyVbckjJgDvkj"),
                 ("Phật Pháp",            "8u97ewbLyV5dwePspwJY1w"),
                 ("Minh Anh",             "cZgBA3YXc4tD8QiLJDvr4z"),
@@ -1059,6 +1062,8 @@ class DubFeatureWidget(QWidget):
         for v in self._all_pekka_items:
             name = str(v.get("name") or "Unknown")
             vid = v.get("id")
+            if self._target_lang() == "vi" and name.strip().casefold() == "ngọc huyền":
+                vid = NGOC_HUYEN_PEKKA_ID
             if not vid or vid in seen:
                 continue
             if not _pekka_voice_matches_language(v, self._target_lang()):
